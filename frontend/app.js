@@ -45,6 +45,7 @@ const activeSignals  = {};   // trackId → { up, dn } DOM elements
 // trackMeta stores the canonical src/tgt so we can derive direction per-train
 const trackMeta      = {};   // trackId → { src, tgt }
 let selectedStationId = null;
+const activeYards = {};
 
 const mapContainer = document.getElementById('map-container');
 const eventLog     = document.getElementById('event-log');
@@ -386,10 +387,12 @@ function buildMap(stations, tracks) {
         // 1. Draw the Yard Spur (The tail with the diamond)
         const yardEl = document.createElement('div');
         yardEl.className = 'yard-spur';
+        yardEl.dataset.id = station.id; // Add ID
         yardEl.style.left = `${coords.x - 1}px`; // Centered on X
         yardEl.style.top  = `${coords.y}px`;     // Starts at the exact center of the station
         yardEl.style.transform = `rotate(20deg)`; // Angles it downwards and slightly right!
         mapContainer.appendChild(yardEl);
+        activeYards[station.id] = yardEl;
 
         // 2. Draw the main Station Node (Draws OVER the start of the spur line)
         const el = document.createElement('div');
@@ -476,92 +479,73 @@ function updateState(data) {
         }
     }
 
-    // 2. Track Coloring (BUG 1 FIX: Strictly read C++ Mutex Locks!)
+// 2. Track & Yard Coloring
     const lockedSet = new Set(data.locked_tracks || []);
+    const yardSet = new Set(data.locked_yards || []); // Get occupied yards
     let lockedCount = 0;
 
+    for (const sid in activeYards) {
+        if (yardSet.has(sid)) activeYards[sid].classList.add('occupied');
+        else activeYards[sid].classList.remove('occupied');
+    }
+
     for (const trackId in activeTracks) {
+        // ... (Keep your existing pair.up / pair.dn locked logic exactly the same) ...
         const pair = activeTracks[trackId];
         const sigPair = activeSignals[trackId];
-        const isLocked = lockedSet.has(trackId); // Checks if THIS EXACT direction is locked
-
+        const isLocked = lockedSet.has(trackId);
         if (isLocked) lockedCount++;
-
         if (pair.up) {
-            if (isLocked) {
-                if (!pair.up.classList.contains('locked')) {
-                    pair.up.classList.add('locked');
-                    if (sigPair && sigPair.up) sigPair.up.classList.replace('clear', 'danger');
-                }
-            } else {
-                if (pair.up.classList.contains('locked')) {
-                    pair.up.classList.remove('locked');
-                    if (sigPair && sigPair.up) sigPair.up.classList.replace('danger', 'clear');
-                }
-            }
+            if (isLocked) { if (!pair.up.classList.contains('locked')) { pair.up.classList.add('locked'); if (sigPair && sigPair.up) sigPair.up.classList.replace('clear', 'danger'); } }
+            else { if (pair.up.classList.contains('locked')) { pair.up.classList.remove('locked'); if (sigPair && sigPair.up) sigPair.up.classList.replace('danger', 'clear'); } }
         }
-
         if (pair.dn) {
-            if (isLocked) {
-                if (!pair.dn.classList.contains('locked')) {
-                    pair.dn.classList.add('locked');
-                    if (sigPair && sigPair.dn) sigPair.dn.classList.replace('clear', 'danger');
-                }
-            } else {
-                if (pair.dn.classList.contains('locked')) {
-                    pair.dn.classList.remove('locked');
-                    if (sigPair && sigPair.dn) sigPair.dn.classList.replace('danger', 'clear');
-                }
-            }
+            if (isLocked) { if (!pair.dn.classList.contains('locked')) { pair.dn.classList.add('locked'); if (sigPair && sigPair.dn) sigPair.dn.classList.replace('clear', 'danger'); } }
+            else { if (pair.dn.classList.contains('locked')) { pair.dn.classList.remove('locked'); if (sigPair && sigPair.dn) sigPair.dn.classList.replace('danger', 'clear'); } }
         }
     }
 
-    // 3. Trains (BUG 2 FIX: Simplified Directional Math)
+    // 3. Trains (YARD DISPLACEMENT MATH)
     const currentTrainIds = new Set();
     if (data.trains) {
         data.trains.forEach(t => {
             currentTrainIds.add(t.id);
             let targetX = 0, targetY = 0;
-            
-            // Match the UI glide speed to your C++ sleep physics
             let speed = (t.type === 'Express') ? 7 : (t.type === 'Freight') ? 18 : 12;
 
             if (nodeCoords[t.loc]) {
-                targetX = nodeCoords[t.loc].x;
-                targetY = nodeCoords[t.loc].y;
+                // NEW: IF IN YARD, SNAP TO THE SPUR ANGLE
+                if (t.state === 'YARD') {
+                    targetX = nodeCoords[t.loc].x + 8;  // Math.sin(20deg)
+                    targetY = nodeCoords[t.loc].y + 23; // Math.cos(20deg)
+                } else {
+                    targetX = nodeCoords[t.loc].x;
+                    targetY = nodeCoords[t.loc].y;
+                }
             } else if (t.loc && t.loc.includes('-')) {
+                // ... (Keep your existing track dx/dy math exactly the same) ...
                 const [s, g] = t.loc.split('-');
                 if (nodeCoords[s] && nodeCoords[g]) {
-                    
-                    // Always calculate relative to the current direction of travel
                     const dx = nodeCoords[g].x - nodeCoords[s].x;
                     const dy = nodeCoords[g].y - nodeCoords[s].y;
-                    const { px, py } = perpOffset(dx, dy, 10); // Offset to the right-hand rail
-
-                    // SET TARGET TO THE DESTINATION STATION + RAIL OFFSET
+                    const { px, py } = perpOffset(dx, dy, 10); 
                     targetX = nodeCoords[g].x + px; 
                     targetY = nodeCoords[g].y + py;
 
-                    // If the train just popped into existence, snap it to the STARTING station
                     if (!activeTrains[t.id]) {
                         const el = document.createElement('div');
                         el.className = 'train ' + t.type;
                         el.innerText = t.id;
                         mapContainer.appendChild(el);
                         activeTrains[t.id] = el;
-
-                        let startX = nodeCoords[s].x + px;
-                        let startY = nodeCoords[s].y + py;
-
-                        el.style.transition = 'none'; // Snap instantly
-                        el.style.left = `${startX}px`;
-                        el.style.top = `${startY}px`;
-                        el.getBoundingClientRect(); // Force browser reflow
+                        el.style.transition = 'none'; 
+                        el.style.left = `${nodeCoords[s].x + px}px`;
+                        el.style.top = `${nodeCoords[s].y + py}px`;
+                        el.getBoundingClientRect(); 
                     }
                 } else return;
             } else return;
 
-            // Apply the smooth CSS glide to the destination
             if (activeTrains[t.id]) {
                 activeTrains[t.id].style.transition = `left ${speed}s linear, top ${speed}s linear`;
                 activeTrains[t.id].style.left = `${targetX}px`;

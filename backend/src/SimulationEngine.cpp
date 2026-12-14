@@ -7,11 +7,52 @@
 namespace SimulationEngine {
     std::unordered_map<std::string, std::shared_ptr<Train>> active_trains;
     std::vector<std::thread> train_threads;
+
+        // Benchmarking counters
+    std::atomic<int> total_spawned{0};
+    std::atomic<int> active_threads{0};
+    std::atomic<int> peak_active_threads{0};
+    std::atomic<int> total_completed{0};
+
+    std::atomic<int> in_transit{0};
+    std::atomic<int> peak_in_transit{0};
+    std::atomic<int> total_tcas{0};
     
     std::atomic<bool> global_estop(false);
     std::atomic<bool> is_paused(true); 
     std::atomic<bool> master_clock_running(false);
     std::atomic<int> sim_time_mins(0);
+
+
+        void updatePeak(std::atomic<int>& peak, int current) {
+        int previous = peak.load();
+
+        while (current > previous &&
+               !peak.compare_exchange_weak(previous, current)) {
+        }
+    }
+
+        struct ActiveThreadGuard {
+        ActiveThreadGuard() {
+            int current = ++active_threads;
+            updatePeak(peak_active_threads, current);
+        }
+
+        ~ActiveThreadGuard() {
+            --active_threads;
+        }
+    };
+
+    struct TransitGuard {
+        TransitGuard() {
+            int current = ++in_transit;
+            updatePeak(peak_in_transit, current);
+        }
+
+        ~TransitGuard() {
+            --in_transit;
+        }
+    };
 
     void toggleSimulation() {
         is_paused = !is_paused;
@@ -31,26 +72,57 @@ namespace SimulationEngine {
         }
     }
 
-    void resetSimulation() {
-        is_paused = true;
-        // 1. Tell all trains to abort their missions
-        for (auto& pair : active_trains) { pair.second->is_aborted = true; }
-        
-        // 2. Wait exactly 300ms for threads to see the abort signal and drop their mutex locks!
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        
-        // 3. Safely wipe the board
+   void resetSimulation() {
+    // 1. Pause the simulation.
+    is_paused = true;
+
+    // 2. Signal every active train to abort.
+    {
         std::lock_guard<std::mutex> lock(NetworkGraph::graph_mutex);
-        active_trains.clear();
-        sim_time_mins = 0;
-        global_estop = false;
-        std::cout << "\n[SYSTEM] === NUCLEAR RESET COMPLETE ===\n";
+
+        for (auto& pair : active_trains) {
+            pair.second->is_aborted = true;
+        }
     }
 
+    // 3. Wait for every train thread to actually terminate.
+    // Do not hold graph_mutex while joining: train threads need it
+    // to finish their cleanup.
+    for (auto& thread : train_threads) {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+
+    train_threads.clear();
+
+    // 4. Clear simulation state and reset benchmark counters.
+    {
+        std::lock_guard<std::mutex> lock(NetworkGraph::graph_mutex);
+
+        active_trains.clear();
+
+        total_spawned = 0;
+        total_completed = 0;
+        peak_active_threads = 0;
+        in_transit = 0;
+        peak_in_transit = 0;
+        total_tcas = 0;
+
+        sim_time_mins = 0;
+        global_estop = false;
+    }
+
+    std::cout << "\n[SYSTEM] === RESET COMPLETE ===\n";
+}
+
     void trainThreadFunction(std::shared_ptr<Train> train) {
+
+         ActiveThreadGuard active_guard;
         // Wait for scheduled time
-        while (is_paused || sim_time_mins < train->scheduled_time_mins) {
-            if (train->is_aborted) return; // Self-Destruct
+        while (is_paused || global_estop) {
+            if (train->is_aborted) return;
+
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         
@@ -91,41 +163,99 @@ namespace SimulationEngine {
             }
 
             if (target_track) {
-                // LOCK THE SPECIFIC DIRECTIONAL TRACK
-                std::lock_guard<std::mutex> track_lock(target_track->segment_lock);
-                train->current_location = target_track->id;
-                
-                // --- NEW: ULTRA-SLOW DEMO SPEEDS ---
-                // Express = 7s, Local = 12s, Freight = 18s
-                int speed_ms = 12000; // Default to Local
-                if (train->type == "Express") speed_ms = 7000; 
-                else if (train->type == "Freight") speed_ms = 18000; 
+                // --- PREDICTION ENGINE & YARD INTERLOCKING ---
+                while (true) {
+                    if (train->is_aborted) return;
+                    while (is_paused || global_estop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-                // Micro-sleep loop so trains can be aborted mid-movement
-                int elapsed = 0;
-                while (elapsed < speed_ms) {
-                    if (train->is_aborted) return; // Drops the lock automatically!
-                    while (is_paused || global_estop) {
-                        if (train->is_aborted) return;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    bool must_yield = false;
+                    
+                    // 1. Look-Ahead Priority Scan
+                    {
+                        std::lock_guard<std::mutex> lock(NetworkGraph::graph_mutex);
+                        for (const auto& pair : active_trains) {
+                            auto other = pair.second;
+                            if (other->id == train->id || !other->has_departed || other->is_aborted) continue;
+                            
+                            // If the other train has a HIGHER priority (lower number)
+                            if (other->priority < train->priority) {
+                                // Is it at my station?
+                                if (other->current_location == train->current_location) must_yield = true;
+                                else if (other->current_location.find("-") != std::string::npos) {
+                                    // Is it on the track on final approach to my station?
+                                    std::string approaching_dest = other->current_location.substr(other->current_location.find("-") + 1);
+                                    if (approaching_dest == train->current_location) must_yield = true;
+                                }
+                            }
+                        }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    elapsed += 50;
+
+                    // 2. Deadlock Resolution
+                    if (must_yield) {
+    total_tcas++;
+    train->state = "YARD";
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    continue;
+}
+
+if (!target_track->segment_lock.try_lock()) {
+    total_tcas++;
+    train->state = "YARD";
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    continue;
+}
+
+                    // 3. Clearance Granted! Proceed onto Main Line.
+                    train->state = "MOVING";
+                    std::unique_lock<std::mutex> track_lock(target_track->segment_lock, std::adopt_lock); 
+                    TransitGuard transit_guard;// Safely inherit the try_lock
+                    train->current_location = target_track->id;
+                    
+                    int speed_ms = (train->type == "Express") ? 7000 : (train->type == "Freight") ? 18000 : 12000; 
+                    int elapsed = 0;
+                    while (elapsed < speed_ms) {
+                        if (train->is_aborted) return; 
+                        while (is_paused || global_estop) {
+                            if (train->is_aborted) return;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        elapsed += 50;
+                    }
+                    break; // Escapes the Prediction loop when track is completed
                 }
             }
             train->current_location = next_station;
         }
 
         if (!train->is_aborted) {
-            std::lock_guard<std::mutex> lock(NetworkGraph::graph_mutex);
-            active_trains.erase(train->id);
-        }
+    bool completed = (train->current_location == train->route.back());
+
+    if (completed) {
+        total_completed++;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(NetworkGraph::graph_mutex);
+        active_trains.erase(train->id);
+    }
+
+    std::cout << "\n[BENCHMARK]"
+              << " Spawned: " << total_spawned.load()
+              << " | Completed: " << total_completed.load()
+              << " | Active workers: " << active_threads.load()
+              << " | Peak active workers: " << peak_active_threads.load()
+              << " | Peak trains holding tracks: " << peak_in_transit.load()
+              << " | Yard-yield events: " << total_tcas.load()
+              << std::endl;
+}
     }
 
     void spawnTrain(std::string id, std::string type, int priority, std::vector<std::string> route, int sched_time_mins) {
         auto train = std::make_shared<Train>(id, type, priority, route, sched_time_mins);
         active_trains[id] = train;
         train_threads.emplace_back(std::thread(trainThreadFunction, train));
+total_spawned++;
     }
 } */
 

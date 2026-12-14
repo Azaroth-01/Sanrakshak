@@ -1,4 +1,4 @@
-# Install script for directory: /home/aaryamaan/Documents/Sanrakshak/backend
+# Install script for directory: /home/aaryamaan/Desktop/web_dev/Sanrakshan/backend
 
 # Set the install prefix
 if(NOT DEFINED CMAKE_INSTALL_PREFIX)
@@ -50,5 +50,5 @@ endif()
 
 string(REPLACE ";" "\n" CMAKE_INSTALL_MANIFEST_CONTENT
        "${CMAKE_INSTALL_MANIFEST_FILES}")
-file(WRITE "/home/aaryamaan/Documents/Sanrakshak/backend/build/${CMAKE_INSTALL_MANIFEST}"
+file(WRITE "/home/aaryamaan/Desktop/web_dev/Sanrakshan/backend/build/${CMAKE_INSTALL_MANIFEST}"
      "${CMAKE_INSTALL_MANIFEST_CONTENT}")

@@ -107,12 +107,17 @@ namespace WebServer {
                         int m = j["sched_min"].get<int>();
                         int sched_time_mins = (h * 60) + m; 
                         
+                        // --- NEW: CALCULATE TRUE PRIORITY ---
+                        int priority = 2; // Default to Local (Medium)
+                        if (type == "Express") priority = 1;      // Highest
+                        else if (type == "Freight") priority = 3; // Lowest
+
                         std::vector<std::string> route = NetworkGraph::calculateShortestPath(src, tgt);
                         
-                        // --- THE FIX: ROUTING ERROR CATCHER ---
                         if (route.size() >= 2) {
-                            SimulationEngine::spawnTrain(name, type, 1, route, sched_time_mins);
-                            std::cout << "[SERVER] Queued " << type << " '" << name << "' for Min " << sched_time_mins << " | Route: " << route.size() << " stops." << std::endl;
+                            // Pass 'priority' instead of the hardcoded '1'
+                            SimulationEngine::spawnTrain(name, type, priority, route, sched_time_mins);
+                            std::cout << "[SERVER] Queued " << type << " '" << name << "' (Priority: " << priority << ") for Min " << sched_time_mins << " | Route: " << route.size() << " stops." << std::endl;
                         } else {
                             std::cout << "\n[CRITICAL ERROR] DISPATCH FAILED! No continuous track path exists from " << src << " to " << tgt << "!\n" << std::endl;
                         }
@@ -160,18 +165,25 @@ namespace WebServer {
                 payload["trains"] = nlohmann::json::array();
                 payload["locked_tracks"] = nlohmann::json::array(); 
                 
-                // --- CRITICAL CLOCK SYNC ---
-               // --- CRITICAL CLOCK SYNC ---
-                payload["sim_active"] = !SimulationEngine::is_paused.load(); // Send TRUE if running!
+                // --- NEW: ARRAY FOR OCCUPIED YARDS ---
+                payload["locked_yards"] = nlohmann::json::array(); 
+                
+                payload["sim_active"] = !SimulationEngine::is_paused.load(); 
                 payload["sim_time"] = SimulationEngine::sim_time_mins.load();
-                // ---------------------------
                 
                 for (const auto& pair : SimulationEngine::active_trains) {
                     auto t = pair.second;
-                    if (!t->has_departed) continue; // Keep sleeping trains hidden from the map!
+                    if (!t->has_departed) continue; 
+                    
+                    // --- NEW: BROADCAST TRAIN STATE ("MOVING" or "YARD") ---
                     payload["trains"].push_back({
-                        {"id", t->id}, {"type", t->type}, {"loc", t->current_location}
+                        {"id", t->id}, {"type", t->type}, {"loc", t->current_location}, {"state", t->state}
                     });
+                    
+                    // --- NEW: TELL UI WHICH YARDS ARE OCCUPIED ---
+                    if (t->state == "YARD") {
+                        payload["locked_yards"].push_back(t->current_location);
+                    }
                 }
 
                 std::lock_guard<std::mutex> graph_lock(NetworkGraph::graph_mutex);

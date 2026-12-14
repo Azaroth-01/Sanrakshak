@@ -11,6 +11,15 @@ namespace SimulationEngine {
     // --- Data Storage ---
     extern std::unordered_map<std::string, std::shared_ptr<Train>> active_trains;
     
+    // Benchmarking metrics
+extern std::atomic<int> total_spawned;
+extern std::atomic<int> active_threads;
+extern std::atomic<int> peak_active_threads;
+extern std::atomic<int> total_completed;
+
+extern std::atomic<int> in_transit;
+extern std::atomic<int> peak_in_transit;
+extern std::atomic<int> total_tcas;
     // --- State Control Flags ---
     extern std::atomic<bool> is_paused;          // Toggles movement/clock
     extern std::atomic<bool> global_estop;      // Emergency Stop (all red)
