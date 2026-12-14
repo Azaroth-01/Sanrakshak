@@ -1,3 +1,0 @@
-/home/aaryamaan/Desktop/web_dev/Sanrakshan/backend/build/CMakeFiles/sanrakshan_server.dir
-/home/aaryamaan/Desktop/web_dev/Sanrakshan/backend/build/CMakeFiles/edit_cache.dir
-/home/aaryamaan/Desktop/web_dev/Sanrakshan/backend/build/CMakeFiles/rebuild_cache.dir
